@@ -4,6 +4,9 @@ __pycache__/
 *.egg-info/
 .DS_Store
 outputs/
+dist/
+build/
+.pytest_cache/
 tmp_benchmark_smoke/
 *.joblib
 training_features.npy

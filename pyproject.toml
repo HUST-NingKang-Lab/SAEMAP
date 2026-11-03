@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spear-amp"
+version = "0.1.0"
+description = "SPEAR: structure-aware antimicrobial peptide prediction from protein sequences."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "Zixin Kang", email = "29590kang@gmail.com" },
+]
+dependencies = [
+    "biopython",
+    "joblib",
+    "numpy",
+    "pandas",
+    "scikit-learn",
+    "torch",
+    "tqdm",
+    "transformers",
+]
+
+[project.urls]
+Homepage = "https://github.com/HUST-NingKang-Lab/SPEAR"
+Repository = "https://github.com/HUST-NingKang-Lab/SPEAR"
+
+[project.scripts]
+spear = "spear.cli:main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
