@@ -1,0 +1,17 @@
+name: SPEAR
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.10
+  - foldseek
+  - pip
+  - pip:
+      - biopython
+      - joblib
+      - numpy
+      - pandas
+      - scikit-learn
+      - torch
+      - tqdm
+      - transformers

@@ -1,0 +1,11 @@
+__pycache__/
+.pycache_check/
+*.py[cod]
+*.egg-info/
+.DS_Store
+outputs/
+tmp_benchmark_smoke/
+*.joblib
+training_features.npy
+get_struc_seq_*.tsv
+get_struc_seq_*.tsv.dbtype

@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,6 +18,12 @@ from tqdm import tqdm
 from transformers import EsmForProteinFolding, EsmModel, EsmTokenizer
 
 
+DEFAULT_ESMFOLD_MODEL = "facebook/esmfold_v1"
+DEFAULT_ESM_MODEL = "facebook/esm2_t33_650M_UR50D"
+DEFAULT_SAPROT_MODEL = "westlake-repl/SaProt_650M_AF2"
+DEFAULT_THRESHOLD = 0.5
+
+
 @dataclass
 class PipelineConfig:
     esmfold_model: str
@@ -30,6 +37,8 @@ class PipelineConfig:
     embed_batch_size: int = 64
     chain: str = "A"
     seed: int = 0
+    threshold: float = DEFAULT_THRESHOLD
+    keep_all: bool = False
 
 
 class SeqDataset(Dataset):
@@ -62,8 +71,81 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
+def has_trained_classifiers(model_dir: str | Path) -> bool:
+    return any(Path(model_dir).glob("*.joblib"))
+
+
+def resolve_foldseek_bin(explicit: str | None = None) -> str:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    env = os.environ.get("FOLDSEEK_BIN")
+    if env:
+        candidates.append(Path(env))
+    conda = os.environ.get("CONDA_PREFIX")
+    if conda:
+        candidates.extend(
+            [
+                Path(conda) / "bin" / "foldseek",
+                Path(conda) / "Library" / "bin" / "foldseek.exe",
+            ]
+        )
+    which = shutil.which("foldseek")
+    if which:
+        candidates.append(Path(which))
+
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+        if path.is_dir():
+            for name in ("foldseek", "foldseek.exe"):
+                inner = path / name
+                if inner.is_file():
+                    return str(inner)
+
+    raise FileNotFoundError(
+        "Foldseek executable not found. Install it with "
+        "`conda install -c conda-forge -c bioconda foldseek`, then pass --foldseek-bin "
+        "or set FOLDSEEK_BIN to the executable file."
+    )
+
+
+def score_predictions(
+    pred_df: pd.DataFrame,
+    score_cols: list[str],
+    threshold: float = DEFAULT_THRESHOLD,
+    keep_all: bool = False,
+) -> pd.DataFrame:
+    """Mark consensus positives and compute the SPEAR score.
+
+    A peptide is SPEAR-positive only when every available classifier score is
+    strictly greater than ``threshold``. ``SPEAR_score`` is the mean of those
+    classifier scores.
+    """
+    if not score_cols:
+        raise ValueError("No trained classifiers (*.joblib) were found in the model directory.")
+
+    out = pred_df.copy()
+    out["SPEAR_score"] = out[score_cols].mean(axis=1)
+    out["mean_score"] = out["SPEAR_score"]
+    out["SPEAR_positive"] = (out[score_cols] > threshold).all(axis=1)
+    out = out.sort_values(
+        ["SPEAR_positive", "SPEAR_score"],
+        ascending=[False, False],
+        kind="mergesort",
+    )
+    n_pos = int(out["SPEAR_positive"].sum())
+    print(
+        f"{n_pos}/{len(out)} peptides passed the SPEAR consensus "
+        f"(all classifier scores > {threshold})."
+    )
+    if not keep_all:
+        out = out.loc[out["SPEAR_positive"]]
+    return out.reset_index(drop=True)
 
 
 def read_sequences(input_path: str, id_col: str | None, seq_col: str | None) -> pd.DataFrame:
@@ -72,21 +154,27 @@ def read_sequences(input_path: str, id_col: str | None, seq_col: str | None) -> 
         from Bio import SeqIO
 
         records = [(record.id, str(record.seq)) for record in SeqIO.parse(str(path), "fasta")]
-        return pd.DataFrame(records, columns=["id", "sequence"])
-
-    df = pd.read_csv(path)
-    resolved_id_col = id_col or _first_existing_or_none(df, ["id", "seq_name", "name", "value", "Peptide_ID"])
-    resolved_seq_col = seq_col or _first_existing(df, ["sequence", "seq", "protein_seq"])
-    if resolved_id_col is None:
-        out = df[[resolved_seq_col]].copy()
-        out.insert(0, "id", [f"seq_{idx + 1}" for idx in range(len(out))])
-        out.columns = ["id", "sequence"]
+        out = pd.DataFrame(records, columns=["id", "sequence"])
     else:
-        out = df[[resolved_id_col, resolved_seq_col]].copy()
-        out.columns = ["id", "sequence"]
+        df = pd.read_csv(path)
+        resolved_id_col = id_col or _first_existing_or_none(df, ["id", "seq_name", "name", "value", "Peptide_ID"])
+        resolved_seq_col = seq_col or _first_existing(df, ["sequence", "seq", "protein_seq"])
+        if resolved_id_col is None:
+            out = df[[resolved_seq_col]].copy()
+            out.insert(0, "id", [f"seq_{idx + 1}" for idx in range(len(out))])
+            out.columns = ["id", "sequence"]
+        else:
+            out = df[[resolved_id_col, resolved_seq_col]].copy()
+            out.columns = ["id", "sequence"]
+
     out["id"] = out["id"].astype(str).map(_safe_id)
     out["sequence"] = out["sequence"].astype(str).str.upper()
-    return out.drop_duplicates(subset=["sequence"]).reset_index(drop=True)
+    n_before = len(out)
+    out = out.drop_duplicates(subset=["sequence"]).reset_index(drop=True)
+    n_dropped = n_before - len(out)
+    if n_dropped:
+        print(f"Dropped {n_dropped} duplicate sequences; kept {len(out)} unique peptides.")
+    return out
 
 
 def fold_sequences(
@@ -139,28 +227,41 @@ def extract_structure_sequences(
     from foldseek_util import get_struc_seq
 
     records = []
+    error_records = []
     for idx, row in tqdm(seq_df.iterrows(), total=len(seq_df), desc="Foldseek 3Di"):
         seq_id = _safe_id(row["id"])
         pdb_path = Path(pdb_dir) / f"{seq_id}.pdb"
-        parsed = get_struc_seq(
-            config.foldseek_bin,
-            str(pdb_path),
-            chains=[config.chain],
-            process_id=idx,
-            plddt_mask=False,
-        )[config.chain]
-        aa_seq, foldseek_seq, combined_seq = parsed
-        records.append(
-            {
-                "id": seq_id,
-                "seq": aa_seq,
-                "foldseek_seq": foldseek_seq,
-                "combined_seq": combined_seq,
-            }
-        )
+        try:
+            parsed = get_struc_seq(
+                config.foldseek_bin,
+                str(pdb_path),
+                chains=[config.chain],
+                process_id=idx,
+                plddt_mask=False,
+            )[config.chain]
+            aa_seq, foldseek_seq, combined_seq = parsed
+            records.append(
+                {
+                    "id": seq_id,
+                    "seq": aa_seq,
+                    "foldseek_seq": foldseek_seq,
+                    "combined_seq": combined_seq,
+                }
+            )
+        except Exception as exc:
+            error_records.append({"id": seq_id, "pdb": str(pdb_path), "error": str(exc)})
+
+    if not records:
+        raise RuntimeError("No structure sequences were extracted successfully.")
+
     out_df = pd.DataFrame(records)
-    Path(output_csv).parent.mkdir(parents=True, exist_ok=True)
-    out_df.to_csv(output_csv, index=False)
+    output_path = Path(output_csv)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    out_df.to_csv(output_path, index=False)
+    if error_records:
+        error_path = output_path.with_name(f"{output_path.stem}_errors.csv")
+        pd.DataFrame(error_records).to_csv(error_path, index=False)
+        print(f"Saved {len(error_records)} failed Foldseek conversions to {error_path}")
     return out_df
 
 
@@ -194,17 +295,41 @@ def train(
     (model_path / "config.json").write_text(json.dumps(asdict(config), indent=2))
 
 
+def ensure_trained_classifiers(
+    model_dir: str,
+    config: PipelineConfig,
+    training_csv: str | None,
+    force_recompute: bool = False,
+) -> None:
+    if has_trained_classifiers(model_dir) and not force_recompute:
+        print(f"Using existing classifiers in {model_dir}")
+        return
+    if not training_csv:
+        raise ValueError(
+            f"No trained classifiers found in {model_dir}. "
+            "Provide --training-csv to train them, or point --model-dir to a folder with "
+            "RandomForest.joblib and HistGradientBoosting.joblib."
+        )
+    train(training_csv, model_dir, config, force_recompute=force_recompute)
+
+
 def predict(
     structure_csv: str,
     model_dir: str,
     output_csv: str,
     config: PipelineConfig,
+    threshold: float | None = None,
+    keep_all: bool | None = None,
 ) -> pd.DataFrame:
     seqs = pd.read_csv(structure_csv)
     required = {"id", "seq", "combined_seq"}
     missing = required - set(seqs.columns)
     if missing:
         raise ValueError(f"Inference CSV missing columns: {sorted(missing)}")
+
+    threshold = config.threshold if threshold is None else threshold
+    keep_all = config.keep_all if keep_all is None else keep_all
+    _warn_long_sequences(seqs["seq"].astype(str).tolist(), config.max_len, "query")
 
     esm_embeds = embed_sequences(seqs["seq"].tolist(), config.esm_model, config)
     saprot_embeds = embed_sequences(seqs["combined_seq"].tolist(), config.saprot_model, config)
@@ -217,26 +342,28 @@ def predict(
         col = clf_path.stem
         pred_df[col] = clf.predict_proba(features)[:, 1]
         score_cols.append(col)
-    pred_df["mean_score"] = pred_df[score_cols].mean(axis=1)
-    pred_df = pred_df.sort_values("mean_score", ascending=False)
+    pred_df = score_predictions(pred_df, score_cols, threshold=threshold, keep_all=keep_all)
     Path(output_csv).parent.mkdir(parents=True, exist_ok=True)
     pred_df.to_csv(output_csv, index=False)
+    print(f"Saved {len(pred_df)} prediction rows to {output_csv}")
     return pred_df
 
 
 def run_all(args: argparse.Namespace) -> None:
     config = _config_from_args(args)
+    config.foldseek_bin = resolve_foldseek_bin(config.foldseek_bin or None)
     seed_everything(config.seed)
     seq_df = read_sequences(args.input, args.id_col, args.seq_col)
+    _warn_long_sequences(seq_df["sequence"].tolist(), config.max_len, "query")
     work_dir = Path(args.work_dir)
     pdb_dir = work_dir / "structures"
     structure_csv = work_dir / "structure_sequences.csv"
-    model_dir = work_dir / "model"
+    model_dir = Path(args.model_dir) if args.model_dir else work_dir / "model"
     output_csv = Path(args.output)
 
     fold_sequences(seq_df, str(pdb_dir), config)
     extract_structure_sequences(seq_df, str(pdb_dir), str(structure_csv), config)
-    train(args.training_csv, str(model_dir), config, args.force_recompute)
+    ensure_trained_classifiers(str(model_dir), config, args.training_csv, args.force_recompute)
     predict(str(structure_csv), str(model_dir), str(output_csv), config)
 
 
@@ -284,6 +411,7 @@ def _get_or_make_training_features(
     if feature_path.exists() and not force_recompute:
         return np.load(feature_path)
 
+    _warn_long_sequences(training["seq"].astype(str).tolist(), config.max_len, "training")
     esm_embeds = embed_sequences(training["seq"].tolist(), config.esm_model, config)
     saprot_embeds = embed_sequences(training["combined_seq"].tolist(), config.saprot_model, config)
     features = np.concatenate([esm_embeds, saprot_embeds], axis=1)
@@ -301,6 +429,15 @@ def _mean_pool_without_special_tokens(hidden: torch.Tensor, attention_mask: torc
     mask = mask.unsqueeze(-1).float()
     denom = mask.sum(dim=1).clamp_min(1.0)
     return (hidden * mask).sum(dim=1) / denom
+
+
+def _warn_long_sequences(seqs: Iterable[str], max_len: int, label: str) -> None:
+    n_long = sum(1 for seq in seqs if len(seq) > max_len)
+    if n_long:
+        print(
+            f"Warning: {n_long} {label} sequences exceed --max-len {max_len} "
+            "and will be truncated during embedding."
+        )
 
 
 def _first_existing(df: pd.DataFrame, candidates: Iterable[str]) -> str:
@@ -328,30 +465,47 @@ def _empty_cuda_cache() -> None:
 
 def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
     return PipelineConfig(
-        esmfold_model=args.esmfold_model,
-        esm_model=args.esm_model,
-        saprot_model=args.saprot_model,
-        foldseek_bin=args.foldseek_bin,
-        fold_device=args.fold_device,
-        embed_device=args.embed_device,
+        esmfold_model=getattr(args, "esmfold_model", DEFAULT_ESMFOLD_MODEL),
+        esm_model=getattr(args, "esm_model", DEFAULT_ESM_MODEL),
+        saprot_model=getattr(args, "saprot_model", DEFAULT_SAPROT_MODEL),
+        foldseek_bin=getattr(args, "foldseek_bin", "") or "",
+        fold_device=getattr(args, "fold_device", "cuda:0"),
+        embed_device=getattr(args, "embed_device", "cuda:0"),
         max_len=args.max_len,
-        fold_batch_size=args.fold_batch_size,
-        embed_batch_size=args.embed_batch_size,
-        chain=args.chain,
+        fold_batch_size=getattr(args, "fold_batch_size", 8),
+        embed_batch_size=getattr(args, "embed_batch_size", 64),
+        chain=getattr(args, "chain", "A"),
         seed=args.seed,
+        threshold=getattr(args, "threshold", DEFAULT_THRESHOLD),
+        keep_all=getattr(args, "keep_all", False),
     )
+
+
+def _run_train(args: argparse.Namespace) -> None:
+    train(args.training_csv, args.model_dir, _config_from_args(args), args.force_recompute)
+
+
+def _run_predict(args: argparse.Namespace) -> None:
+    predict(args.structure_csv, args.model_dir, args.output, _config_from_args(args))
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="AMP-SiGMA sequence-to-structure-to-embedding prediction pipeline."
+        description="SPEAR sequence-to-structure-to-embedding AMP prediction pipeline."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    run_parser = subparsers.add_parser("run", help="Run folding, 3Di extraction, training, and prediction.")
-    _add_common_args(run_parser)
+    run_parser = subparsers.add_parser("run", help="Fold, extract 3Di, train if needed, and predict.")
+    _add_embed_args(run_parser)
+    _add_fold_args(run_parser)
+    _add_score_args(run_parser)
     run_parser.add_argument("--input", required=True, help="Input FASTA/CSV containing protein sequences.")
-    run_parser.add_argument("--training-csv", required=True, help="CSV with seq, combined_seq, value columns.")
+    run_parser.add_argument(
+        "--training-csv",
+        default=None,
+        help="CSV with seq, combined_seq, value columns. Required only when classifiers are missing.",
+    )
+    run_parser.add_argument("--model-dir", default=None, help="Classifier folder. Defaults to <work-dir>/model.")
     run_parser.add_argument("--output", default="outputs/predictions.csv")
     run_parser.add_argument("--work-dir", default="outputs")
     run_parser.add_argument("--id-col", default=None)
@@ -360,34 +514,68 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.set_defaults(func=run_all)
 
     train_parser = subparsers.add_parser("train", help="Train classifiers from an existing structure-sequence CSV.")
-    _add_common_args(train_parser)
+    _add_embed_args(train_parser)
     train_parser.add_argument("--training-csv", required=True)
     train_parser.add_argument("--model-dir", default="outputs/model")
     train_parser.add_argument("--force-recompute", action="store_true")
-    train_parser.set_defaults(func=lambda args: train(args.training_csv, args.model_dir, _config_from_args(args), args.force_recompute))
+    train_parser.set_defaults(func=_run_train)
 
     pred_parser = subparsers.add_parser("predict", help="Predict from an existing CSV with id, seq, combined_seq.")
-    _add_common_args(pred_parser)
+    _add_embed_args(pred_parser)
+    _add_score_args(pred_parser)
     pred_parser.add_argument("--structure-csv", required=True)
     pred_parser.add_argument("--model-dir", default="outputs/model")
     pred_parser.add_argument("--output", default="outputs/predictions.csv")
-    pred_parser.set_defaults(func=lambda args: predict(args.structure_csv, args.model_dir, args.output, _config_from_args(args)))
+    pred_parser.set_defaults(func=_run_predict)
 
     return parser
 
 
-def _add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--esmfold-model", required=True, help="Local path or HF id for ESMFold.")
-    parser.add_argument("--esm-model", required=True, help="Local path or HF id for ESM2.")
-    parser.add_argument("--saprot-model", required=True, help="Local path or HF id for SaProt.")
-    parser.add_argument("--foldseek-bin", required=True, help="Path to foldseek executable.")
-    parser.add_argument("--fold-device", default="cuda:0")
+def _add_embed_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--esm-model",
+        default=DEFAULT_ESM_MODEL,
+        help=f"Local path or HF id for ESM2. Default: {DEFAULT_ESM_MODEL}",
+    )
+    parser.add_argument(
+        "--saprot-model",
+        default=DEFAULT_SAPROT_MODEL,
+        help=f"Local path or HF id for SaProt. Default: {DEFAULT_SAPROT_MODEL}",
+    )
     parser.add_argument("--embed-device", default="cuda:0")
     parser.add_argument("--max-len", type=int, default=128)
-    parser.add_argument("--fold-batch-size", type=int, default=8)
     parser.add_argument("--embed-batch-size", type=int, default=64)
-    parser.add_argument("--chain", default="A")
     parser.add_argument("--seed", type=int, default=0)
+
+
+def _add_fold_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--esmfold-model",
+        default=DEFAULT_ESMFOLD_MODEL,
+        help=f"Local path or HF id for ESMFold. Default: {DEFAULT_ESMFOLD_MODEL}",
+    )
+    parser.add_argument(
+        "--foldseek-bin",
+        default=None,
+        help="Path to the foldseek executable. Auto-detected from FOLDSEEK_BIN, PATH, or CONDA_PREFIX.",
+    )
+    parser.add_argument("--fold-device", default="cuda:0")
+    parser.add_argument("--fold-batch-size", type=int, default=8)
+    parser.add_argument("--chain", default="A")
+
+
+def _add_score_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=DEFAULT_THRESHOLD,
+        help="A peptide is SPEAR-positive only when every classifier score is greater than this value.",
+    )
+    parser.add_argument(
+        "--keep-all",
+        action="store_true",
+        help="Write every peptide. By default only consensus-positive peptides are written.",
+    )
 
 
 def main() -> None:

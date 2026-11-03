@@ -4,7 +4,16 @@ from pathlib import Path
 import pandas as pd
 from tqdm import tqdm
 
-from spear_pipeline import PipelineConfig, predict, seed_everything, train
+from spear_pipeline import (
+    DEFAULT_ESM_MODEL,
+    DEFAULT_SAPROT_MODEL,
+    PipelineConfig,
+    _add_score_args,
+    ensure_trained_classifiers,
+    predict,
+    resolve_foldseek_bin,
+    seed_everything,
+)
 
 
 def extract_structure_folder(
@@ -65,35 +74,25 @@ def extract_structure_folder(
     return structure_df
 
 
-def has_trained_classifiers(model_dir: str) -> bool:
-    return any(Path(model_dir).glob("*.joblib"))
-
-
 def run(args: argparse.Namespace) -> None:
     config = PipelineConfig(
         esmfold_model="",
         esm_model=args.esm_model,
         saprot_model=args.saprot_model,
-        foldseek_bin=args.foldseek_bin,
+        foldseek_bin=resolve_foldseek_bin(args.foldseek_bin),
         embed_device=args.embed_device,
         max_len=args.max_len,
         embed_batch_size=args.embed_batch_size,
         chain=args.chain,
         seed=args.seed,
+        threshold=args.threshold,
+        keep_all=args.keep_all,
     )
     seed_everything(config.seed)
 
     extract_structure_folder(args.pdb_dir, args.structure_csv, config)
-
-    if not has_trained_classifiers(args.model_dir):
-        if not args.training_csv:
-            raise ValueError(
-                "No trained classifiers found in model-dir. Provide --training-csv to train them first."
-            )
-        train(args.training_csv, args.model_dir, config, force_recompute=args.force_recompute)
-
+    ensure_trained_classifiers(args.model_dir, config, args.training_csv, args.force_recompute)
     predict(args.structure_csv, args.model_dir, args.output, config)
-    print(f"Saved predictions to {args.output}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -101,9 +100,13 @@ def build_parser() -> argparse.ArgumentParser:
         description="Predict AMP scores directly from an existing folder of PDB/CIF structures."
     )
     parser.add_argument("--pdb-dir", required=True, help="Folder containing .pdb or .cif files.")
-    parser.add_argument("--foldseek-bin", required=True, help="Path to foldseek executable.")
-    parser.add_argument("--esm-model", required=True, help="Local path or HF id for ESM2.")
-    parser.add_argument("--saprot-model", required=True, help="Local path or HF id for SaProt.")
+    parser.add_argument(
+        "--foldseek-bin",
+        default=None,
+        help="Path to the foldseek executable. Auto-detected from FOLDSEEK_BIN, PATH, or CONDA_PREFIX.",
+    )
+    parser.add_argument("--esm-model", default=DEFAULT_ESM_MODEL, help="Local path or HF id for ESM2.")
+    parser.add_argument("--saprot-model", default=DEFAULT_SAPROT_MODEL, help="Local path or HF id for SaProt.")
     parser.add_argument("--model-dir", default="outputs/model", help="Folder containing or storing classifiers.")
     parser.add_argument("--training-csv", default=None, help="Optional training CSV if classifiers do not exist.")
     parser.add_argument("--structure-csv", default="outputs/structure_sequences_from_pdb.csv")
@@ -114,6 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--chain", default="A")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--force-recompute", action="store_true")
+    _add_score_args(parser)
     return parser
 
 

@@ -1,3 +1,4 @@
+"""Experimental sequence-optimization helper. It is not part of the SPEAR prediction CLI."""
 
 from transformers import EsmTokenizer, EsmModel
 from transformers import EsmForMaskedLM

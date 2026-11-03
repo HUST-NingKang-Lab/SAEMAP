@@ -1,18 +1,27 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# download.sh
-# Install Python and system dependencies for SEGMA.
+echo "=== SPEAR dependency installer ==="
 
-set -e
+if [[ -f requirements.txt ]]; then
+  echo "[1/2] Installing Python packages from requirements.txt"
+  pip install -r requirements.txt
+else
+  echo "requirements.txt not found" >&2
+  exit 1
+fi
 
-echo "=== SEGMA Dependency Installer ==="
+echo "[2/2] Installing Foldseek with conda"
+conda install -c conda-forge -c bioconda foldseek -y
 
-# Step 1: Install Python packages
-echo "[1/2] Installing Python dependencies from requirements.txt..."
-pip install -r requirements.txt
+if command -v foldseek >/dev/null 2>&1; then
+  echo "Foldseek: $(command -v foldseek)"
+  foldseek version || true
+fi
 
-# Step 2: Install Foldseek via conda
-echo "[2/2] Installing Foldseek using conda..."
-conda install bioconda::foldseek -y
-
-echo "=== All dependencies installed successfully! ==="
+echo "Default Hugging Face model ids used by SPEAR:"
+echo "  ESMFold: facebook/esmfold_v1"
+echo "  ESM2:    facebook/esm2_t33_650M_UR50D"
+echo "  SaProt:  westlake-repl/SaProt_650M_AF2"
+echo "Pass local directories to --esmfold-model / --esm-model / --saprot-model if the models are already downloaded."
+echo "=== Done ==="

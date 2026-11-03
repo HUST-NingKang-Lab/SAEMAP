@@ -3,7 +3,15 @@ from pathlib import Path
 
 import pandas as pd
 
-from spear_pipeline import PipelineConfig, predict, seed_everything, train
+from spear_pipeline import (
+    DEFAULT_ESM_MODEL,
+    DEFAULT_SAPROT_MODEL,
+    PipelineConfig,
+    _add_score_args,
+    ensure_trained_classifiers,
+    predict,
+    seed_everything,
+)
 
 
 def normalize_structure_table(
@@ -35,10 +43,6 @@ def normalize_structure_table(
     return out
 
 
-def has_trained_classifiers(model_dir: str) -> bool:
-    return any(Path(model_dir).glob("*.joblib"))
-
-
 def run(args: argparse.Namespace) -> None:
     config = PipelineConfig(
         esmfold_model="",
@@ -49,6 +53,8 @@ def run(args: argparse.Namespace) -> None:
         max_len=args.max_len,
         embed_batch_size=args.embed_batch_size,
         seed=args.seed,
+        threshold=args.threshold,
+        keep_all=args.keep_all,
     )
     seed_everything(config.seed)
 
@@ -59,16 +65,8 @@ def run(args: argparse.Namespace) -> None:
         seq_col=args.seq_col,
         combined_col=args.combined_col,
     )
-
-    if not has_trained_classifiers(args.model_dir):
-        if not args.training_csv:
-            raise ValueError(
-                "No trained classifiers found in model-dir. Provide --training-csv to train them first."
-            )
-        train(args.training_csv, args.model_dir, config, force_recompute=args.force_recompute)
-
+    ensure_trained_classifiers(args.model_dir, config, args.training_csv, args.force_recompute)
     predict(args.normalized_csv, args.model_dir, args.output, config)
-    print(f"Saved predictions to {args.output}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -76,8 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Predict AMP scores from an existing Foldseek/SaProt structure-sequence CSV."
     )
     parser.add_argument("--structure-table", required=True, help="CSV containing seq and combined_seq columns.")
-    parser.add_argument("--esm-model", required=True, help="Local path or HF id for ESM2.")
-    parser.add_argument("--saprot-model", required=True, help="Local path or HF id for SaProt.")
+    parser.add_argument("--esm-model", default=DEFAULT_ESM_MODEL, help="Local path or HF id for ESM2.")
+    parser.add_argument("--saprot-model", default=DEFAULT_SAPROT_MODEL, help="Local path or HF id for SaProt.")
     parser.add_argument("--model-dir", default="outputs/model", help="Folder containing or storing classifiers.")
     parser.add_argument("--training-csv", default=None, help="Optional training CSV if classifiers do not exist.")
     parser.add_argument("--normalized-csv", default="outputs/normalized_structure_table.csv")
@@ -90,6 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--embed-batch-size", type=int, default=64)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--force-recompute", action="store_true")
+    _add_score_args(parser)
     return parser
 
 
@@ -113,4 +112,3 @@ def _safe_id(value: object) -> str:
 
 if __name__ == "__main__":
     run(build_parser().parse_args())
-

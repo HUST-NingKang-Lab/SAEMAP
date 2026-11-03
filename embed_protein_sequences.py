@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from spear_pipeline import PipelineConfig, embed_sequences, read_sequences, seed_everything
+from spear_pipeline import DEFAULT_ESM_MODEL, PipelineConfig, embed_sequences, read_sequences, seed_everything
 
 
 def read_input_sequences(args: argparse.Namespace) -> pd.DataFrame:
@@ -73,7 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
     input_group = parser.add_mutually_exclusive_group(required=True)
     input_group.add_argument("--sequence", help="Single protein sequence.")
     input_group.add_argument("--input", help="FASTA or CSV containing protein sequences.")
-    parser.add_argument("--model", required=True, help="Local path or HF id for an ESM-compatible model.")
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_ESM_MODEL,
+        help=f"Local path or HF id for an ESM-compatible model. Default: {DEFAULT_ESM_MODEL}",
+    )
     parser.add_argument("--output-npy", default="outputs/protein_embeddings.npy")
     parser.add_argument("--metadata-csv", default="outputs/protein_embedding_metadata.csv")
     parser.add_argument("--output-csv", default=None, help="Optional wide CSV containing embedding columns.")
