@@ -30,7 +30,10 @@ Repository = "https://github.com/HUST-NingKang-Lab/SPEAR"
 spear = "spear.cli:main"
 
 [tool.setuptools]
-include-package-data = false
+include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+spear = ["data/*.csv"]

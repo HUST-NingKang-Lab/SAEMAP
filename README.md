@@ -1,6 +1,8 @@
 # SPEAR
 
-**SPEAR** (**S**equence-structure **P**eptide **E**mbedding-guided **A**ntimicrobial **R**andom-forest predictor) scores peptides with ESM2 sequence embeddings and SaProt structure embeddings. A peptide is positive only when **both classifier scores are greater than 0.5**. **SPEAR_score** is the mean of those two scores.
+**SPEAR** scores peptides with ESM2 sequence embeddings and SaProt structure embeddings. A peptide is positive only when **both classifier scores are greater than 0.5**. **SPEAR_score** is the mean of those two scores.
+
+The default command **trains** RandomForest and HistGradientBoosting from the bundled table `src/spear/data/all_peptide_structure_seqs_for_training.csv`, writes `*.joblib` to `~/.cache/spear/model`, then **predicts**. Later runs reuse those classifiers.
 
 ## Install
 
@@ -9,7 +11,7 @@ conda install -c conda-forge -c bioconda foldseek
 pip install git+https://github.com/HUST-NingKang-Lab/SPEAR.git
 ```
 
-`pip` does not include ESM2, ESMFold, SaProt, or Foldseek. Provide local weight directories for the three models; Foldseek is taken from `PATH`, `FOLDSEEK_BIN`, or `CONDA_PREFIX`.
+`pip` does not include ESM2, ESMFold, SaProt, or Foldseek. Provide local weight directories; Foldseek is taken from `PATH`, `FOLDSEEK_BIN`, or `CONDA_PREFIX`.
 
 ## Predict
 
@@ -21,9 +23,7 @@ spear predict peptides.fasta \
   -o scores.csv
 ```
 
-The output table includes `RandomForest`, `HistGradientBoosting`, `SPEAR_score`, and `SPEAR_positive`.
-
-Classifiers are read from `--model-dir` (default `~/.cache/spear/model`). If that folder has no `.joblib` files, add `--training-csv` once.
+The first run trains, then scores. Retrain with `--force-recompute`. Output columns: `RandomForest`, `HistGradientBoosting`, `SPEAR_score`, `SPEAR_positive`.
 
 ```python
 from spear import predict_sequences

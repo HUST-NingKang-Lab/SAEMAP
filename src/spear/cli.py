@@ -7,9 +7,11 @@ from .pipeline import (
     DEFAULT_THRESHOLD,
     PipelineConfig,
     _add_score_args,
+    default_training_csv,
     predict_sequences,
     require_local_model,
     resolve_model_dir,
+    resolve_training_csv,
     train,
 )
 from .predict_structures import predict_from_pdb
@@ -26,12 +28,10 @@ def build_parser() -> argparse.ArgumentParser:
             "must both score above 0.5. SPEAR_score is the mean of those scores."
         ),
         epilog=(
-            "Sequence prediction requires local ESM2, ESMFold, and SaProt weights. "
-            "pip does not install those weights or Foldseek. "
-            "Foldseek is auto-detected from PATH, FOLDSEEK_BIN, or CONDA_PREFIX. "
-            "Classifiers default to ~/.cache/spear/model; pass --training-csv once "
-            "if RandomForest.joblib and HistGradientBoosting.joblib are missing. "
-            "Legacy scripts such as python spear_pipeline.py remain available."
+            "The default command trains classifiers from the bundled training table, "
+            "writes *.joblib to ~/.cache/spear/model, then predicts. Later runs reuse "
+            "those classifiers unless --force-recompute is set. Provide local ESM2, "
+            "ESMFold, and SaProt directories; Foldseek is auto-detected."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -41,11 +41,12 @@ def build_parser() -> argparse.ArgumentParser:
         "predict",
         help="Predict AMP scores from a FASTA or sequence CSV.",
         description=(
-            "Main SPEAR path: sequences -> ESMFold -> Foldseek 3Di -> "
-            "ESM2+SaProt embeddings -> RandomForest and HistGradientBoosting. "
-            "A peptide is SPEAR-positive only when both classifier scores are "
-            "greater than --threshold. Output columns: RandomForest, "
-            "HistGradientBoosting, SPEAR_score, SPEAR_positive."
+            "Train from the bundled table if classifiers are missing, then score "
+            "sequences: ESMFold -> Foldseek 3Di -> ESM2+SaProt embeddings -> "
+            "RandomForest and HistGradientBoosting. A peptide is SPEAR-positive "
+            "only when both classifier scores are greater than --threshold. "
+            "Output columns: RandomForest, HistGradientBoosting, SPEAR_score, "
+            "SPEAR_positive."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -66,13 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    train_parser.add_argument(
-        "--training-csv",
-        required=True,
-        help="CSV with seq, combined_seq, and value columns.",
-    )
     _add_required_weight_args(train_parser, include_esmfold=False)
-    _add_shared_runtime_args(train_parser, include_fold=False, include_output=False, include_training=False)
+    _add_shared_runtime_args(train_parser, include_fold=False, include_output=False, include_training=True)
     train_parser.set_defaults(func=_cmd_train)
 
     pdb_parser = subparsers.add_parser(
@@ -150,8 +146,8 @@ def _add_shared_runtime_args(
     if include_training:
         parser.add_argument(
             "--training-csv",
-            default=None,
-            help="Train classifiers once when --model-dir has no *.joblib files.",
+            default=default_training_csv(),
+            help="Training table used to fit classifiers before prediction.",
         )
     if include_output:
         parser.add_argument("-o", "--output", default="scores.csv", help="Output score table.")
@@ -214,7 +210,12 @@ def _cmd_train(args: argparse.Namespace) -> None:
         seed=args.seed,
         threshold=DEFAULT_THRESHOLD,
     )
-    train(args.training_csv, resolve_model_dir(args.model_dir), config, args.force_recompute)
+    train(
+        resolve_training_csv(args.training_csv),
+        resolve_model_dir(args.model_dir),
+        config,
+        args.force_recompute,
+    )
 
 
 def _cmd_from_pdb(args: argparse.Namespace) -> None:

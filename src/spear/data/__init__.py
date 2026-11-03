@@ -1,0 +1,1 @@
+"""Bundled SPEAR training table."""

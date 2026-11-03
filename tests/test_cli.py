@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from spear import predict_sequences
 from spear.cli import build_parser
-from spear.pipeline import DEFAULT_MODEL_DIR, require_local_model
+from spear.pipeline import DEFAULT_MODEL_DIR, default_training_csv, require_local_model
 
 
 class CliBindingTests(unittest.TestCase):
@@ -45,11 +45,21 @@ class CliBindingTests(unittest.TestCase):
         self.assertEqual(args.model_dir, str(DEFAULT_MODEL_DIR))
         self.assertEqual(Path(args.model_dir).name, "model")
         self.assertEqual(Path(args.model_dir).parent.name, "spear")
+        self.assertEqual(args.training_csv, default_training_csv())
+        self.assertTrue(Path(args.training_csv).is_file())
+
+    def test_bundled_training_table_has_required_columns(self) -> None:
+        import pandas as pd
+
+        table = Path(default_training_csv())
+        self.assertTrue(table.is_file())
+        header = pd.read_csv(table, nrows=0)
+        self.assertTrue({"seq", "combined_seq", "value"}.issubset(header.columns))
 
     def test_secondary_commands_require_local_embed_weights(self) -> None:
         parser = build_parser()
         with self.assertRaises(SystemExit):
-            parser.parse_args(["train", "--training-csv", "train.csv"])
+            parser.parse_args(["train"])
         with self.assertRaises(SystemExit):
             parser.parse_args(["from-pdb", "structures"])
         with self.assertRaises(SystemExit):

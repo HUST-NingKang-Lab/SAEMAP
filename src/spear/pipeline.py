@@ -24,6 +24,7 @@ DEFAULT_ESM_MODEL = "facebook/esm2_t33_650M_UR50D"
 DEFAULT_SAPROT_MODEL = "westlake-repl/SaProt_650M_AF2"
 DEFAULT_THRESHOLD = 0.5
 DEFAULT_MODEL_DIR = Path.home() / ".cache" / "spear" / "model"
+TRAINING_CSV_NAME = "all_peptide_structure_seqs_for_training.csv"
 
 
 @dataclass
@@ -84,6 +85,29 @@ def has_trained_classifiers(model_dir: str | Path) -> bool:
 def resolve_model_dir(model_dir: str | Path | None = None) -> str:
     path = Path(model_dir).expanduser() if model_dir else DEFAULT_MODEL_DIR
     return str(path)
+
+
+def default_training_csv() -> str:
+    packaged = Path(__file__).resolve().parent / "data" / TRAINING_CSV_NAME
+    if packaged.is_file():
+        return str(packaged)
+    repo_root = Path(__file__).resolve().parents[2]
+    for candidate in (repo_root / "data" / TRAINING_CSV_NAME, repo_root / TRAINING_CSV_NAME):
+        if candidate.is_file():
+            return str(candidate)
+    raise FileNotFoundError(
+        f"Bundled training table {TRAINING_CSV_NAME} was not found. "
+        "Reinstall spear-amp or pass --training-csv."
+    )
+
+
+def resolve_training_csv(training_csv: str | Path | None = None) -> str:
+    if training_csv:
+        path = Path(training_csv).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"Training CSV not found: {training_csv}")
+        return str(path)
+    return default_training_csv()
 
 
 def require_local_model(path: str | Path | None, label: str) -> str:
@@ -324,13 +348,9 @@ def ensure_trained_classifiers(
     if has_trained_classifiers(model_dir) and not force_recompute:
         print(f"Using existing classifiers in {model_dir}")
         return
-    if not training_csv:
-        raise ValueError(
-            f"No trained classifiers found in {model_dir}. "
-            "Provide --training-csv to train them, or point --model-dir to a folder with "
-            "RandomForest.joblib and HistGradientBoosting.joblib."
-        )
-    train(training_csv, model_dir, config, force_recompute=force_recompute)
+    training_path = resolve_training_csv(training_csv)
+    print(f"Training classifiers from {training_path}")
+    train(training_path, model_dir, config, force_recompute=force_recompute)
 
 
 def predict(
@@ -429,7 +449,7 @@ def predict_sequences(
     ensure_trained_classifiers(
         model_path,
         config,
-        str(training_csv) if training_csv else None,
+        resolve_training_csv(training_csv),
         force_recompute,
     )
     return predict(str(structure_csv), model_path, output_csv, config)
@@ -449,7 +469,12 @@ def run_all(args: argparse.Namespace) -> None:
 
     fold_sequences(seq_df, str(pdb_dir), config)
     extract_structure_sequences(seq_df, str(pdb_dir), str(structure_csv), config)
-    ensure_trained_classifiers(str(model_dir), config, args.training_csv, args.force_recompute)
+    ensure_trained_classifiers(
+        str(model_dir),
+        config,
+        resolve_training_csv(getattr(args, "training_csv", None)),
+        args.force_recompute,
+    )
     predict(str(structure_csv), str(model_dir), str(output_csv), config)
 
 
@@ -568,7 +593,12 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
 
 
 def _run_train(args: argparse.Namespace) -> None:
-    train(args.training_csv, args.model_dir, _config_from_args(args), args.force_recompute)
+    train(
+        resolve_training_csv(getattr(args, "training_csv", None)),
+        args.model_dir,
+        _config_from_args(args),
+        args.force_recompute,
+    )
 
 
 def _run_predict(args: argparse.Namespace) -> None:
@@ -589,7 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--training-csv",
         default=None,
-        help="CSV with seq, combined_seq, value columns. Required only when classifiers are missing.",
+        help="Training table used to fit classifiers before prediction. Defaults to the bundled SPEAR training CSV.",
     )
     run_parser.add_argument("--model-dir", default=None, help="Classifier folder. Defaults to <work-dir>/model.")
     run_parser.add_argument("--output", default="outputs/predictions.csv")
@@ -601,7 +631,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     train_parser = subparsers.add_parser("train", help="Train classifiers from an existing structure-sequence CSV.")
     _add_embed_args(train_parser)
-    train_parser.add_argument("--training-csv", required=True)
+    train_parser.add_argument(
+        "--training-csv",
+        default=None,
+        help="Training table. Defaults to the bundled SPEAR training CSV.",
+    )
     train_parser.add_argument("--model-dir", default="outputs/model")
     train_parser.add_argument("--force-recompute", action="store_true")
     train_parser.set_defaults(func=_run_train)
